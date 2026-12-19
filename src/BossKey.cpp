@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unordered_set>
 #include <ShlObj.h>
+#include <TlHelp32.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 
@@ -138,10 +139,10 @@ static std::wstring MakeMuteRecoverLine(const std::wstring& deviceId,
 
 // ============================================================
 // 跨进程窗口操作的非阻塞辅助
-// 背景：这些操作运行在承载 WH_MOUSE_LL 鼠标钩子的 UI 线程上。
-//       GetWindowTextW / ShowWindow 会向目标窗口线程同步发送消息，
-//       目标进程（如浏览器）一时无响应时会把该线程卡住，导致低级
-//       鼠标钩子无法派发，表现为"全系统鼠标点击无响应、键盘正常"。
+// 背景：隐藏动作在 UI 线程执行，鼠标钩子在专用线程。跨进程同步等待会
+//       拖住 UI 线程；更严重的是，若把仍持有鼠标捕获的窗口隐藏，所有
+//       鼠标输入会被不可见窗口独占，表现为"全系统鼠标点击无响应、键盘正常"。
+//       因此这里的清理全部有界，并且清理不干净时宁可不隐藏。
 // ============================================================
 namespace {
     // 系统当前的输入模式：鼠标捕获窗口、菜单循环宿主、移动/缩放循环宿主。
@@ -176,6 +177,77 @@ namespace {
         return ra != nullptr && ra == rb;
     }
 
+    // 收集与目标窗口相关的输入队列线程：
+    //   - 前台输入队列（0）
+    //   - 目标顶层窗口所属线程
+    //   - 目标及其子窗口所属进程的所有 GUI 线程
+    // WebView2/CEF/Electron 的捕获窗口常位于子进程或另一条 GUI 线程，
+    // 只查顶层窗口线程会漏掉，隐藏后不可见窗口仍会独占鼠标捕获。
+    struct ChildPidCollect {
+        std::vector<DWORD>* pids = nullptr;
+        int scanned = 0;
+        int maxScan = 512;
+        size_t maxPids = 16;
+    };
+
+    std::vector<DWORD> CollectInputQueueThreads(HWND target) {
+        std::vector<DWORD> tids;
+        auto addTid = [&tids](DWORD tid) {
+            if (tid == 0) return;   // 0 单独代表前台队列
+            if (std::find(tids.begin(), tids.end(), tid) == tids.end()) tids.push_back(tid);
+        };
+        tids.push_back(0);  // 前台输入队列
+
+        DWORD targetPid = 0;
+        DWORD targetTid = GetWindowThreadProcessId(target, &targetPid);
+        addTid(targetTid);
+
+        std::vector<DWORD> pids;
+        auto addPid = [&pids](DWORD pid) {
+            if (pid == 0 || pid == GetCurrentProcessId()) return;
+            if (std::find(pids.begin(), pids.end(), pid) == pids.end()) pids.push_back(pid);
+        };
+        addPid(targetPid);
+
+        // 子窗口可能由 WebView2/CEF 的独立进程创建，必须一并检查其线程
+        ChildPidCollect childPids{ &pids };
+        EnumChildWindows(target, [](HWND child, LPARAM lp) -> BOOL {
+            auto* ctx = reinterpret_cast<ChildPidCollect*>(lp);
+            if (++ctx->scanned > ctx->maxScan) return FALSE;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(child, &pid);
+            if (pid && pid != GetCurrentProcessId() &&
+                std::find(ctx->pids->begin(), ctx->pids->end(), pid) == ctx->pids->end()) {
+                if (ctx->pids->size() >= ctx->maxPids) return FALSE;
+                ctx->pids->push_back(pid);
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&childPids));
+
+        if (!pids.empty()) {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap != INVALID_HANDLE_VALUE) {
+                THREADENTRY32 te = {};
+                te.dwSize = sizeof(te);
+                if (Thread32First(snap, &te)) {
+                    do {
+                        if (std::find(pids.begin(), pids.end(), te.th32OwnerProcessID) != pids.end()) {
+                            addTid(te.th32ThreadID);
+                        }
+                    } while (Thread32Next(snap, &te));
+                }
+                CloseHandle(snap);
+            }
+        }
+        return tids;
+    }
+
+    bool HasSameTreeInputMode(HWND target, const InputModeState& st) {
+        return (st.capture && IsSameWindowTree(st.capture, target)) ||
+               (st.menuOwner && IsSameWindowTree(st.menuOwner, target)) ||
+               (st.moveSize && IsSameWindowTree(st.moveSize, target));
+    }
+
     // 单次跨进程发送超时：不使用 SMTO_BLOCK（它要求等待期间不处理
     // 任何其它消息，会让承载鼠标钩子的线程停止派发），目标无响应时 50ms 放弃。
     // deadline 是"整个窗口/整轮处理"共享的时间预算：目标只是"响应但缓慢"时，
@@ -193,44 +265,32 @@ namespace {
         SendMessageTimeoutW(hwnd, WM_CANCELMODE, 0, 0, SMTO_ABORTIFHUNG, timeout, &result);
     }
 
-    // 强制解除系统鼠标捕获：捕获是系统级独占，本线程临时抢占再释放，
-    // 原持有窗口会收到 WM_CAPTURECHANGED 并失去捕获（跨进程同样有效）。
-    // 仅在目标不处理 WM_CANCELMODE 时使用（Chromium 等自绘窗口常见）
-    void ForceReleaseMouseCapture(HWND hostWnd) {
-        if (!hostWnd || !IsWindow(hostWnd)) return;
-        SetCapture(hostWnd);
-        ReleaseCapture();
-    }
+    // 取消目标窗口树内的捕获/菜单/移动缩放模式。返回 false 表示仍有残留，
+    // 调用方不得隐藏该窗口：隐藏持有捕获的窗口会让全系统鼠标输入被不可见
+    // 窗口独占，表现为桌面/任务栏/托盘点击全部无响应（Ctrl+Alt+Del 才能解除）。
+    // 这里刻意不使用 SetCapture 强行夺取：SetCapture 会同步通知原捕获窗口，
+    // 浏览器/WebView 繁忙时会把调用线程挂住，甚至把捕获转到隐藏的宿主窗口，
+    // 反而制造同一种假死。
+    bool CancelWindowModes(HWND target) {
+        if (!IsWindow(target)) return true;
+        const std::vector<DWORD> tids = CollectInputQueueThreads(target);
 
-    // 取消目标窗口的内部模式（鼠标捕获/菜单/移动缩放循环）。
-    // 必须针对"真正持有捕获的那个窗口"发送：Chromium 等程序捕获的是子窗口，
-    // 只给顶层窗口发 WM_CANCELMODE 解除不了，隐藏后该窗口仍独占鼠标输入
-    void CancelWindowModes(HWND target, HWND captureHost) {
-        if (!IsWindow(target)) return;
-
-        // 整窗共享一份预算：多个模式对象/两个消息队列叠加时不会超出上限
         ULONGLONG deadline = GetTickCount64() + CANCEL_MODE_BUDGET_MS;
-
-        // 目标线程与前台线程可能不同：两个队列上的残留模式都要处理
-        DWORD tid = GetWindowThreadProcessId(target, nullptr);
-        InputModeState states[2] = {
-            QueryInputModeState(0),
-            (tid && tid != GetCurrentThreadId()) ? QueryInputModeState(tid) : InputModeState()
-        };
-        for (const InputModeState& st : states) {
-            if (st.capture && IsSameWindowTree(st.capture, target)) {
+        for (DWORD tid : tids) {
+            InputModeState st = QueryInputModeState(tid);
+            if (st.capture && IsSameWindowTree(st.capture, target))
                 SendCancelModeBounded(st.capture, deadline);
-                // 自定义 WndProc 可能不把 WM_CANCELMODE 交给 DefWindowProc，
-                // 此时只能由本线程强行夺取捕获再释放（重复夺取无害）
-                ForceReleaseMouseCapture(captureHost);
-            }
-            if (st.moveSize && IsSameWindowTree(st.moveSize, target)) {
+            if (st.moveSize && IsSameWindowTree(st.moveSize, target))
                 SendCancelModeBounded(st.moveSize, deadline);
-            }
-            if (st.menuOwner && IsSameWindowTree(st.menuOwner, target)) {
+            if (st.menuOwner && IsSameWindowTree(st.menuOwner, target))
                 SendCancelModeBounded(st.menuOwner, deadline);
-            }
         }
+
+        // 复查：预算耗尽或目标忽略 WM_CANCELMODE 时，本轮不允许隐藏
+        for (DWORD tid : tids) {
+            if (HasSameTreeInputMode(target, QueryInputModeState(tid))) return false;
+        }
+        return true;
     }
 
     // 有界探测窗口是否可响应：用于"抢焦点"这类会同步等待目标线程的操作之前，
@@ -446,11 +506,14 @@ static BOOL CALLBACK EnumBossWindowsProc(HWND hwnd, LPARAM lParam) {
 //   5. 可选：静音系统音频
 // ============================================================
 void BossKey::HideWindows() {
-    // 新一轮隐藏：作废上一次"异步隐藏延迟确认"，避免旧记录干扰本次判定
+    // 新一轮隐藏：作废上一次"异步隐藏延迟确认"和输入模式复查，避免旧记录干扰
     if (m_pendingVerify) {
         m_pendingVerify = false;
         if (m_hwnd) KillTimer(m_hwnd, TIMER_BOSSKEY_VERIFY);
     }
+    if (m_hwnd) KillTimer(m_hwnd, TIMER_BOSSKEY_CAPTURE_HEAL);
+    m_captureHealRetries = 0;
+    m_captureHealChecks = 0;
     m_hiddenWindows.clear();
 
     // 枚举匹配绑定规则的窗口（枚举期间复用进程路径缓存）
@@ -505,18 +568,29 @@ void BossKey::HideWindows() {
         }
     }
 
-    // 隐藏所有窗口；跨进程窗口改用异步投递，避免目标短暂繁忙时拖住钩子线程
+    // 隐藏前先对所有目标做输入模式清理。只要任一目标仍持有鼠标捕获/
+    // 菜单/移动缩放循环，本轮就不隐藏任何窗口：隐藏持有捕获的窗口会让
+    // 全系统鼠标输入被不可见窗口独占，表现为桌面/任务栏/托盘点击全部
+    // 无响应，只有 Ctrl+Alt+Del 才能解除。
+    for (auto& hw : m_hiddenWindows) {
+        if (!IsWindow(hw.hwnd)) continue;
+        if (!CancelWindowModes(hw.hwnd)) {
+            m_hiddenWindows.clear();
+            m_active = false;
+            m_pendingVerify = false;
+            m_pendingVerifyRetries = 0;
+            m_captureHealRetries = 0;
+            ShowTrayNotification(Tr(L"目标窗口正在拖拽或捕获鼠标，已取消隐藏。请松开鼠标后重试。"), true);
+            return;
+        }
+    }
+
+    // 隐藏所有窗口；跨进程窗口改用异步投递，避免目标短暂繁忙时拖住 UI 线程
     std::vector<HWND> targets;
     targets.reserve(m_hiddenWindows.size());
-    // 强制解除捕获需要一个属于本线程的窗口：优先用鼠标钩子的通知窗口，
-    // 未安装鼠标钩子（仅用键盘热键触发）时退回主窗口
-    HWND captureHost = m_mouseNotifyWnd ? m_mouseNotifyWnd : m_hwnd;
     bool anyAsync = false;
     for (auto& hw : m_hiddenWindows) {
         if (!IsWindow(hw.hwnd)) continue;
-        // 先释放目标窗口可能持有的鼠标捕获，避免隐藏后鼠标输入仍被
-        // 无响应窗口独占
-        CancelWindowModes(hw.hwnd, captureHost);
         // 逐窗口记录是否走了异步隐藏：可见但请求尚未落地时，
         // 恢复和清理阶段都不能把它当作“已恢复/从未隐藏”（R15-M03）
         const bool async = SetWindowShowState(hw.hwnd, SW_HIDE);
@@ -579,6 +653,7 @@ void BossKey::HideWindows() {
             ClearRecoverFile();
         }
         HealStuckInputMode();
+        ArmCaptureHealTimer(300);
         return;
     }
 
@@ -600,8 +675,10 @@ void BossKey::HideWindows() {
         if (m_hwnd) SetTimer(m_hwnd, TIMER_BOSSKEY_VERIFY, BOSSKEY_VERIFY_DELAY_MS, nullptr);
     }
 
-    // 收尾自愈：异步隐藏生效后，被隐藏的窗口可能仍独占鼠标捕获
+    // 收尾自愈：异步隐藏生效后，被隐藏的窗口可能仍独占鼠标捕获。
+    // 再做一次延迟复查，覆盖 ShowWindowAsync 之后浏览器重新捕获的竞态
     HealStuckInputMode();
+    ArmCaptureHealTimer(300);
 }
 
 // ============================================================
@@ -614,6 +691,9 @@ void BossKey::ShowWindows() {
         m_pendingVerify = false;
         if (m_hwnd) KillTimer(m_hwnd, TIMER_BOSSKEY_VERIFY);
     }
+    if (m_hwnd) KillTimer(m_hwnd, TIMER_BOSSKEY_CAPTURE_HEAL);
+    m_captureHealRetries = 0;
+    m_captureHealChecks = 0;
     HWND lastForeground = nullptr;
     bool anyAsync = false;
     std::vector<HWND> targets;
@@ -686,6 +766,10 @@ void BossKey::ShowWindows() {
     m_pendingVerifyRetries = 0;
     if (m_hwnd) SetTimer(m_hwnd, TIMER_BOSSKEY_VERIFY, BOSSKEY_VERIFY_DELAY_MS, nullptr);
     HealStuckInputMode();
+    if (m_active) {
+        m_captureHealRetries = 0;
+        ArmCaptureHealTimer(300);
+    }
 }
 
 // ============================================================
@@ -757,6 +841,11 @@ void BossKey::VerifyPendingHide() {
         }
         SaveRecoverFile();
         HealStuckInputMode();
+        if (m_active) {
+            m_captureHealRetries = 0;
+            m_captureHealChecks = 0;
+            ArmCaptureHealTimer(300);
+        }
         return;
     }
 
@@ -802,10 +891,7 @@ void BossKey::VerifyPendingHide() {
 // 只在窗口"已不可见"或"属于本次隐藏清单"时处理：可见窗口持有捕获
 // 可能是用户正在拖拽/框选，不能打断。
 // ============================================================
-void BossKey::HealStuckInputMode() {
-    HWND captureHost = m_mouseNotifyWnd ? m_mouseNotifyWnd : m_hwnd;
-    if (!captureHost || !IsWindow(captureHost)) return;
-
+bool BossKey::HealStuckInputMode() {
     auto isStuck = [this](HWND h) {
         if (!h || !IsWindow(h)) return false;
         if (!IsWindowVisible(h)) return true;
@@ -815,28 +901,25 @@ void BossKey::HealStuckInputMode() {
         return false;
     };
 
-    // 检查前台队列 + 每个隐藏窗口所属线程的队列（去重）：隐藏后前台常常
-    // 已切换到别的线程，只查前台队列会漏掉滞留在原线程上的残留捕获
+    // 前台队列 + 每个隐藏窗口相关进程的所有 GUI 线程（含 WebView2/CEF
+    // 子进程）。只查顶层线程会漏掉子进程/子线程上的捕获窗口。
     std::vector<DWORD> queues;
     queues.push_back(0);
     for (const auto& hw : m_hiddenWindows) {
         if (!hw.hwnd || !IsWindow(hw.hwnd)) continue;
-        DWORD tid = GetWindowThreadProcessId(hw.hwnd, nullptr);
-        if (tid && tid != GetCurrentThreadId() &&
-            std::find(queues.begin(), queues.end(), tid) == queues.end()) {
-            queues.push_back(tid);
+        for (DWORD tid : CollectInputQueueThreads(hw.hwnd)) {
+            if (std::find(queues.begin(), queues.end(), tid) == queues.end()) {
+                queues.push_back(tid);
+            }
         }
     }
 
-    // 整轮修复共享一份预算：多个隐藏窗口各自的线程队列叠加时不会累加成
-    // N×300ms；被跳过的窗口在本次激活流程的后续调用里还会再试
+    // 整轮修复共享一份预算：多个隐藏窗口/线程队列叠加时不会累加成 N×超时
     ULONGLONG deadline = GetTickCount64() + CANCEL_MODE_BUDGET_MS;
     for (DWORD tid : queues) {
         InputModeState st = QueryInputModeState(tid);
         if (st.capture && isStuck(st.capture)) {
             SendCancelModeBounded(st.capture, deadline);
-            // 目标忽略 WM_CANCELMODE 时由本线程强行夺走捕获再释放
-            ForceReleaseMouseCapture(captureHost);
         }
         if (st.moveSize && isStuck(st.moveSize)) {
             SendCancelModeBounded(st.moveSize, deadline);
@@ -845,6 +928,53 @@ void BossKey::HealStuckInputMode() {
             SendCancelModeBounded(st.menuOwner, deadline);
         }
     }
+
+    // 复查：仍有残留则返回 false，由延迟定时器重试；连续失败时恢复窗口，
+    // 宁可让目标窗口重新出现，也不能让隐藏窗口长期独占全系统鼠标
+    for (DWORD tid : queues) {
+        InputModeState st = QueryInputModeState(tid);
+        if ((st.capture && isStuck(st.capture)) ||
+            (st.moveSize && isStuck(st.moveSize)) ||
+            (st.menuOwner && isStuck(st.menuOwner))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void BossKey::ArmCaptureHealTimer(UINT delayMs) {
+    if (!m_hwnd) return;
+    SetTimer(m_hwnd, TIMER_BOSSKEY_CAPTURE_HEAL, delayMs, nullptr);
+}
+
+void BossKey::OnCaptureHealTimer() {
+    if (m_hwnd) KillTimer(m_hwnd, TIMER_BOSSKEY_CAPTURE_HEAL);
+    if (!m_active) {
+        m_captureHealRetries = 0;
+        m_captureHealChecks = 0;
+        return;
+    }
+    ++m_captureHealChecks;
+    if (HealStuckInputMode()) {
+        m_captureHealRetries = 0;
+        // 即使当前正常也继续复查两次：异步隐藏/浏览器处理排队鼠标消息后
+        // 仍可能重新建立捕获，单次检查不足以覆盖这个竞态
+        if (m_captureHealChecks < 3) {
+            ArmCaptureHealTimer(700);
+        } else {
+            m_captureHealChecks = 0;
+        }
+        return;
+    }
+    if (++m_captureHealRetries < 3) {
+        ArmCaptureHealTimer(700);
+        return;
+    }
+    // 多次重试仍无法解除：自动恢复窗口，优先保证系统鼠标可用
+    m_captureHealRetries = 0;
+    m_captureHealChecks = 0;
+    ShowTrayNotification(Tr(L"检测到残留鼠标捕获，已自动恢复窗口以避免系统假死。"), true);
+    ShowWindows();
 }
 
 // ============================================================
@@ -1275,7 +1405,12 @@ void BossKey::CloseBoundProcesses(DWORD timeoutMs, bool allowForce) {
         // 状态已结算：取消可能残留的延迟确认，避免定时器再次改写激活态（R13-A4）
         m_pendingVerify = false;
         m_pendingVerifyRetries = 0;
-        if (m_hwnd) KillTimer(m_hwnd, TIMER_BOSSKEY_VERIFY);
+        if (m_hwnd) {
+            KillTimer(m_hwnd, TIMER_BOSSKEY_VERIFY);
+            KillTimer(m_hwnd, TIMER_BOSSKEY_CAPTURE_HEAL);
+        }
+        m_captureHealRetries = 0;
+        m_captureHealChecks = 0;
         // 绑定进程已全部关闭，清除恢复文件
         ClearRecoverFile();
     } else {

@@ -69,6 +69,9 @@ public:
     // 延迟确认"异步隐藏是否最终生效"（由调用方的定时器驱动）：
     // 生效则重新进入激活态，保证老板键仍能恢复这些窗口；否则清理残留记录
     void VerifyPendingHide();
+    // 隐藏后延迟复查输入模式：若仍有捕获/菜单/移动缩放残留在不可见窗口上，
+    // 先重试解除；多次失败则自动恢复窗口，避免系统鼠标被隐藏窗口独占
+    void OnCaptureHealTimer();
     // 释放缓存的音频 COM 接口：正常退出时须在 CoUninitialize 之前调用
     void ReleaseAudio();
     // 正常退出路径：若系统静音由本程序造成则立即解除。
@@ -89,8 +92,11 @@ private:
     void ShowWindows();
     // 修复隐藏/恢复后残留的输入模式（鼠标捕获/菜单/移动缩放循环）：
     // 已隐藏的窗口若仍独占鼠标捕获，会让全系统鼠标点击都送给它，
-    // 表现为目标窗口按钮与任务栏点击无响应（键盘不受影响）
-    void HealStuckInputMode();
+    // 表现为目标窗口按钮与任务栏点击无响应（键盘不受影响）。
+    // 返回值：true 表示目标窗口树内已无残留输入模式
+    bool HealStuckInputMode();
+    // 安排一次隐藏后的输入模式复查
+    void ArmCaptureHealTimer(UINT delayMs);
     // 设置系统静音/取消静音（通过 Windows Core Audio API）
     // quiet=true：恢复失败时不弹托盘气泡（启动阶段的静默重试使用）
     void SetMute(bool mute, bool forceUnmute = false, bool quiet = false);
@@ -123,6 +129,10 @@ private:
     // 异步隐藏的确认重试次数：隐藏可能晚于首次确认才生效，
     // 过早清账会让迟到隐藏的窗口失去恢复记录
     int m_pendingVerifyRetries = 0;
+    // 隐藏后输入模式复查重试次数；连续失败时自动恢复窗口
+    int m_captureHealRetries = 0;
+    // 隐藏后已执行的复查次数：即使当前正常也复查多次，覆盖异步隐藏后的重新捕获
+    int m_captureHealChecks = 0;
     HWND m_hwnd = nullptr;          // 热键所属窗口句柄
     int m_hotkeyId = 0;             // 热键ID
     bool m_registered = false;      // 热键是否已注册

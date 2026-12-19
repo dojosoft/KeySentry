@@ -7,10 +7,10 @@
 // ============================================================
 #define KS_VERSION_MAJOR 3
 #define KS_VERSION_MINOR 2
-#define KS_VERSION_PATCH 0
-#define KS_VERSION_BUILD 1128
+#define KS_VERSION_PATCH 1
+#define KS_VERSION_BUILD 1220
 
 // RC 的 VALUE 字符串使用窄字符串宏
-#define KS_VERSION_STRING_A "3.2.0.1128"
+#define KS_VERSION_STRING_A "3.2.1.1220"
 // C++ 界面使用宽字符串
-#define KS_VERSION_STRING_W L"3.2.0.1128"
+#define KS_VERSION_STRING_W L"3.2.1.1220"

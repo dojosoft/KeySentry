@@ -2786,6 +2786,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 老板键异步隐藏的延迟确认（一次性）：迟到的隐藏生效后重新进入激活态
             KillTimer(g_mainWnd, TIMER_BOSSKEY_VERIFY);
             g_bossKey.VerifyPendingHide();
+        } else if (wp == TIMER_BOSSKEY_CAPTURE_HEAL) {
+            // 隐藏后延迟复查鼠标捕获/菜单/移动缩放残留，避免不可见窗口独占输入
+            KillTimer(g_mainWnd, TIMER_BOSSKEY_CAPTURE_HEAL);
+            g_bossKey.OnCaptureHealTimer();
         } else if (wp == TIMER_MUTE_RESTORE_RETRY) {
             // 启动静音恢复的静默重试：等待音频服务/默认端点就绪后自动解除静音。
             // 老板键激活期间不能解除静音，等恢复窗口后再继续
@@ -3171,6 +3175,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, TIMER_NUMLOCK_DELAY);  // 清理 NumLock 延迟定时器
             KillTimer(hwnd, TIMER_MUTE_REFRESH);   // 清理静音状态刷新定时器
             KillTimer(hwnd, TIMER_BOSSKEY_VERIFY); // 清理老板键延迟确认定时器
+            KillTimer(hwnd, TIMER_BOSSKEY_CAPTURE_HEAL); // 清理鼠标捕获延迟复查定时器
             KillTimer(hwnd, TIMER_HOOK_WATCH);     // 清理键盘钩子探活定时器
             KillTimer(hwnd, TIMER_MUTE_RESTORE_RETRY); // 清理启动静音恢复重试定时器
             // 先卸载钩子再做窗口恢复/进程关闭：这些操作会跨进程同步调用，
@@ -3224,6 +3229,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, TIMER_NUMLOCK_DELAY);  // 清理 NumLock 延迟定时器
         KillTimer(hwnd, TIMER_MUTE_REFRESH);   // 清理静音状态刷新定时器
         KillTimer(hwnd, TIMER_BOSSKEY_VERIFY); // 清理老板键延迟确认定时器
+        KillTimer(hwnd, TIMER_BOSSKEY_CAPTURE_HEAL); // 清理鼠标捕获延迟复查定时器
         KillTimer(hwnd, TIMER_HOOK_WATCH);     // 清理键盘钩子探活定时器
         KillTimer(hwnd, TIMER_MUTE_RESTORE_RETRY); // 清理启动静音恢复重试定时器
         // 先卸载钩子：恢复窗口/关闭进程可能阻塞 UI 线程，不能让系统输入继续挂在钩子上
